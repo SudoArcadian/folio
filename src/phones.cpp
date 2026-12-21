@@ -1,5 +1,9 @@
 #include "phones.h"
+#include "mounter.h"
 
+#include <QFile>
+#include <QFileInfo>
+#include <QMutex>
 #include <QPointer>
 #include <QUrl>
 #include <algorithm>
@@ -125,7 +129,18 @@ struct Pending {
     QString uri;
     quint64 request;
     GMountOperation *operation;
+    // GVfs asked something: the device is locked, or doesn't trust this
+    // computer yet.
+    bool asked = false;
 };
+
+// The apps' names read so far, by their folders. Listings read them in the
+// background, and the window's title and path look them up.
+QMutex appNamesMutex;
+QHash<QString, QString> &appNames() {
+    static QHash<QString, QString> names;
+    return names;
+}
 
 } // namespace
 
@@ -136,13 +151,24 @@ struct PhonesCallbacks {
         emit static_cast<Phones *>(data)->changed();
     }
 
+    // An iPhone that's locked, or doesn't trust this computer yet, has GVfs
+    // ask whether to try again. Left to GIO, the question is dropped and the
+    // mount fails without a word; what to do about it is said instead.
+    static void question(GMountOperation *operation, const char *, const char **, gpointer data) {
+        g_signal_stop_emission_by_name(operation, "ask-question");
+        static_cast<Pending *>(data)->asked = true;
+        g_mount_operation_reply(operation, G_MOUNT_OPERATION_ABORTED);
+    }
+
     static void mounted(GObject *source, GAsyncResult *result, gpointer data) {
         std::unique_ptr<Pending> pending(static_cast<Pending *>(data));
         GError *error = nullptr;
         const bool ok = g_volume_mount_finish(G_VOLUME(source), result, &error);
         // Mounted meanwhile (by another app) is as good as now.
         const bool already = error && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_ALREADY_MOUNTED);
-        const QString message = ok || already ? QString() : errorText(error);
+        const QString message = ok || already ? QString()
+                              : pending->asked ? Phones::tr("unlock it, tap Trust if it asks, and try again")
+                                               : errorText(error);
         if (error)
             g_error_free(error);
         Phones *self = pending->phones.data();
@@ -199,7 +225,50 @@ Phones::~Phones() {
 
 bool Phones::isPhone(const QString &uri) {
     const QString scheme = QUrl(uri).scheme();
-    return scheme == "mtp" || scheme == "gphoto2";
+    // GVfs reaches the documents at port 3, and what else a device has to
+    // offer at others (or none).
+    return scheme == "mtp" || scheme == "gphoto2"
+           || (scheme == "afc" && uri.section('/', 2, 2).endsWith(":3"));
+}
+
+bool Phones::isDocuments(const QString &folder) {
+    const QString prefix = Mounter::root() + "/afc:host=";
+    return folder.startsWith(prefix) && folder.endsWith(",port=3") && folder.indexOf('/', prefix.size()) < 0;
+}
+
+QHash<QString, QString> Phones::readAppNames(const QString &documents) {
+    QHash<QString, QString> names;
+    if (!isDocuments(documents))
+        return names;
+    const QString host = documents.section("host=", 1).section(',', 0, 0);
+    GFile *root = g_file_new_for_uri(("afc://" + host + ":3/").toUtf8().constData());
+    GFileEnumerator *apps = g_file_enumerate_children(
+        root, G_FILE_ATTRIBUTE_STANDARD_NAME "," G_FILE_ATTRIBUTE_STANDARD_DISPLAY_NAME, G_FILE_QUERY_INFO_NONE,
+        nullptr, nullptr);
+    g_object_unref(root);
+    if (!apps)
+        return names;
+    QHash<QString, int> uses;
+    while (GFileInfo *info = g_file_enumerator_next_file(apps, nullptr, nullptr)) {
+        const QString name = QString::fromUtf8(g_file_info_get_display_name(info)).trimmed();
+        // Shown where a folder's name goes, so it can't look like a path.
+        if (!name.isEmpty() && !name.contains('/')) {
+            names.insert(QFile::decodeName(g_file_info_get_name(info)), name);
+            ++uses[name];
+        }
+        g_object_unref(info);
+    }
+    g_object_unref(apps);
+    names.removeIf([&](const auto &app) { return uses.value(app.value()) > 1; });
+    const QMutexLocker lock(&appNamesMutex);
+    for (auto it = names.cbegin(); it != names.cend(); ++it)
+        appNames().insert(documents + '/' + it.key(), it.value());
+    return names;
+}
+
+QString Phones::appName(const QString &path) {
+    const QMutexLocker lock(&appNamesMutex);
+    return appNames().value(path);
 }
 
 QString Phones::glyph(const QString &uri, const QStringList &icons) {
@@ -273,9 +342,8 @@ void Phones::mount(const QString &uri, quint64 request) {
         emit mounted(request, uri, path, path.isEmpty() ? tr("The drive was changed or removed.") : QString());
         return;
     }
-    // GVfs asks nothing of a phone (the phone itself asks, on its screen, to
-    // allow access), so the operation's default answers do.
     auto *pending = new Pending(this, uri, request);
+    g_signal_connect(pending->operation, "ask-question", G_CALLBACK(PhonesCallbacks::question), pending);
     g_volume_mount(volume, G_MOUNT_MOUNT_NONE, pending->operation, nullptr, PhonesCallbacks::mounted, pending);
     g_object_unref(volume);
 }

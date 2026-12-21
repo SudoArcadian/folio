@@ -1235,6 +1235,27 @@ private slots:
         QCOMPARE(Phones::glyph("gphoto2://Pixel/", {"phone", "phone-symbolic"}), QString("phone"));
     }
 
+    void anIphoneOffersItsDocuments()
+    {
+        // GVfs reaches the documents at port 3. The rest of the device isn't
+        // listed, and GVfs's folder for the documents is told from others.
+        QVERIFY(Phones::isPhone("afc://00008101-000864180C30001E:3/"));
+        QVERIFY(Phones::isPhone("afc://a1b2c3d4e5f60718293a4b5c6d7e8f9001122334:3"));
+        QVERIFY(!Phones::isPhone("afc://00008101-000864180C30001E/"));
+        QVERIFY(!Phones::isPhone("afc://00008101-000864180C30001E:2/"));
+        QCOMPARE(Phones::glyph("afc://00008101-000864180C30001E:3/", {"phone-apple-iphone"}), QString("phone"));
+
+        const QString documents = Mounter::root() + "/afc:host=00008101-000864180C30001E,port=3";
+        QVERIFY(Phones::isDocuments(documents));
+        QVERIFY(!Phones::isDocuments(documents + "/org.videolan.vlc-ios"));
+        QVERIFY(!Phones::isDocuments(documents + "/odd,port=3"));
+        QVERIFY(!Phones::isDocuments(Mounter::root() + "/afc:host=00008101-000864180C30001E"));
+        QVERIFY(!Phones::isDocuments(Mounter::root() + "/sftp:host=nas,port=3"));
+        QVERIFY(!Phones::isDocuments("/home/me/afc:host=phone,port=3"));
+        QVERIFY(Phones::appName(documents).isEmpty());
+        QVERIFY(Phones::readAppNames("/home/me").isEmpty());
+    }
+
     void phonesAreMountedThenReleasedLikeDrives()
     {
         Phones::Device unmounted;

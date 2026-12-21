@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QList>
 #include <QObject>
 #include <QString>
@@ -8,7 +9,7 @@
 typedef struct _GVolumeMonitor GVolumeMonitor;
 
 // Phones and cameras plugged in over USB, as GIO's volume monitor sees them.
-// They talk MTP or PTP, not a filesystem, so UDisks (which lists the drives)
+// They talk MTP, PTP or (iPhones and iPads) AFC, not a filesystem, so UDisks (which lists the drives)
 // never hears of them; GVfs does, and mounts them under its FUSE folder for
 // every app to read. The monitor tells when one comes, goes, or is mounted,
 // so nothing here polls. Only phones and cameras are taken from it: the
@@ -36,12 +37,26 @@ public:
     // Every phone and camera plugged in, mounted or not.
     virtual QList<Device> devices() const;
 
-    // Whether GVfs reaches `uri` over MTP or PTP (gphoto2): a phone or a
-    // camera, never a drive.
+    // Whether GVfs reaches `uri` over MTP or PTP (gphoto2), or it's the
+    // documents of an iPhone or iPad: a phone or a camera, never a drive.
+    // Apple's devices offer more over AFC than the documents their apps
+    // share, but the rest is the system's own, and isn't listed.
     static bool isPhone(const QString &uri);
     // The sidebar's glyph for it: a camera for a camera talking PTP, a phone
     // for everything else.
     static QString glyph(const QString &uri, const QStringList &icons);
+
+    // Whether `folder` is where GVfs mounts the documents of an iPhone or
+    // iPad: a folder for each app that shares any, named by the app's
+    // identifier (org.videolan.vlc-ios).
+    static bool isDocuments(const QString &folder);
+    // The apps' own names (VLC) by identifier, which only GIO tells; two
+    // apps of one name are left out, to go by their identifiers. It asks
+    // the device, so never on the UI thread.
+    static QHash<QString, QString> readAppNames(const QString &documents);
+    // What an app's folder is called on screen, as last read; empty for any
+    // other folder, or before its device's have been read.
+    static QString appName(const QString &path);
 
     // Mounts the phone at `uri`; `mounted` says where it landed, or why it
     // couldn't (an empty folder and an empty error when it was called off).
