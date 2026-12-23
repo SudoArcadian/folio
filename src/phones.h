@@ -37,11 +37,15 @@ public:
     // Every phone and camera plugged in, mounted or not.
     virtual QList<Device> devices() const;
 
-    // Whether GVfs reaches `uri` over MTP or PTP (gphoto2), or it's the
-    // documents of an iPhone or iPad: a phone or a camera, never a drive.
-    // Apple's devices offer more over AFC than the documents their apps
-    // share, but the rest is the system's own, and isn't listed.
+    // Whether GVfs reaches `uri` over MTP or PTP (gphoto2), or it's an iPhone
+    // or iPad's documents or media storage over AFC: a phone or a camera,
+    // never a drive. Apple's devices offer more AFC services than these two,
+    // but the rest isn't listed.
     static bool isPhone(const QString &uri);
+    // Whether `uri` is the media storage of an iPhone or iPad, the default
+    // AFC service (afc://<UDID>/), where DCIM, Books and Downloads are. GVfs
+    // doesn't announce a volume for it, though it mounts at that address.
+    static bool isMedia(const QString &uri);
     // The sidebar's glyph for it: a camera for a camera talking PTP, a phone
     // for everything else.
     static QString glyph(const QString &uri, const QStringList &icons);

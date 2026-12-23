@@ -74,6 +74,29 @@ bool sameUri(const QString &a, const QString &b) {
     return bare(a) == bare(b);
 }
 
+// The media storage beside an iPhone's documents volume: afc://<UDID>:3/
+// (the app documents) becomes afc://<UDID>/ (the default AFC service).
+QString mediaUriFor(const QString &documentsUri) {
+    if (QUrl(documentsUri).scheme() != "afc")
+        return {};
+    const QString authority = documentsUri.section('/', 2, 2);
+    if (!authority.endsWith(":3"))
+        return {};
+    return "afc://" + authority.chopped(2) + "/";
+}
+
+// What kind of Apple device a volume's icon is for; a media row says which
+// storage it is without repeating the documents volume's name.
+QString deviceKind(const QStringList &icons) {
+    for (const QString &icon : icons) {
+        if (icon.contains("ipad"))
+            return QStringLiteral("iPad");
+        if (icon.contains("ipod"))
+            return QStringLiteral("iPod touch");
+    }
+    return QStringLiteral("iPhone");
+}
+
 // The phone's volume, and its mount: its volume's, or failing that (one
 // mounted from its address with no volume to go with it) the mount at that
 // address. The caller unrefs what it gets.
@@ -186,6 +209,37 @@ struct PhonesCallbacks {
                            path.isEmpty() ? QObject::tr("GVfs gave no local folder for the mount") : QString());
     }
 
+    // An iPhone's media storage has no volume to mount; GIO mounts its
+    // address itself, and the answer carries the GFile it was given.
+    static void mountedFile(GObject *source, GAsyncResult *result, gpointer data) {
+        std::unique_ptr<Pending> pending(static_cast<Pending *>(data));
+        GError *error = nullptr;
+        const bool ok = g_file_mount_enclosing_volume_finish(G_FILE(source), result, &error);
+        // Mounted meanwhile (by another app) is as good as now.
+        const bool already = error && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_ALREADY_MOUNTED);
+        const QString message = ok || already ? QString()
+                              : pending->asked ? Phones::tr("unlock it, tap Trust if it asks, and try again")
+                                               : errorText(error);
+        if (error)
+            g_error_free(error);
+        Phones *self = pending->phones.data();
+        if (!self)
+            return;
+        if (!ok && !already) {
+            emit self->mounted(pending->request, pending->uri, {}, message);
+            return;
+        }
+        QString path = owned(g_file_get_path(G_FILE(source)));
+        if (path.isEmpty()) {
+            if (GMount *mount = findMount(self->m_monitor, pending->uri)) {
+                path = mountPath(mount);
+                g_object_unref(mount);
+            }
+        }
+        emit self->mounted(pending->request, pending->uri, path,
+                           path.isEmpty() ? QObject::tr("GVfs gave no local folder for the mount") : QString());
+    }
+
     static void released(GObject *source, GAsyncResult *result, gpointer data, bool ejected) {
         std::unique_ptr<Pending> pending(static_cast<Pending *>(data));
         GError *error = nullptr;
@@ -225,10 +279,16 @@ Phones::~Phones() {
 
 bool Phones::isPhone(const QString &uri) {
     const QString scheme = QUrl(uri).scheme();
-    // GVfs reaches the documents at port 3, and what else a device has to
-    // offer at others (or none).
-    return scheme == "mtp" || scheme == "gphoto2"
-           || (scheme == "afc" && uri.section('/', 2, 2).endsWith(":3"));
+    if (scheme == "mtp" || scheme == "gphoto2")
+        return true;
+    return scheme == "afc" && (isMedia(uri) || uri.section('/', 2, 2).endsWith(":3"));
+}
+
+bool Phones::isMedia(const QString &uri) {
+    if (QUrl(uri).scheme() != "afc")
+        return false;
+    const QString authority = uri.section('/', 2, 2);
+    return !authority.isEmpty() && (!authority.contains(':') || authority.endsWith(":1"));
 }
 
 bool Phones::isDocuments(const QString &folder) {
@@ -300,6 +360,26 @@ QList<Phones::Device> Phones::devices() const {
         }
         seen << uri;
         devices << device;
+
+        // GVfs announces the documents volume of an iPhone or iPad but not
+        // its media storage; add that beside it, and pick up its mount if it
+        // was mounted from its address already.
+        const QString media = mediaUriFor(uri);
+        if (!media.isEmpty()
+            && !std::any_of(seen.cbegin(), seen.cend(), [&](const QString &s) { return sameUri(s, media); })) {
+            Device mediaDevice;
+            mediaDevice.uri = media;
+            mediaDevice.name = tr("Media on %1").arg(deviceKind(device.icons));
+            mediaDevice.icons = device.icons;
+            if (GMount *mount = findMount(m_monitor, media)) {
+                mediaDevice.path = mountPath(mount);
+                mediaDevice.canEject = g_mount_can_eject(mount);
+                mediaDevice.canUnmount = g_mount_can_unmount(mount);
+                g_object_unref(mount);
+            }
+            seen << media;
+            devices << mediaDevice;
+        }
     }
     g_list_free_full(volumes, g_object_unref);
 
@@ -338,8 +418,19 @@ void Phones::mount(const QString &uri, quint64 request) {
         const QString path = mount ? mountPath(mount) : QString();
         if (mount)
             g_object_unref(mount);
-        // Places prefixes the phone's name.
-        emit mounted(request, uri, path, path.isEmpty() ? tr("The drive was changed or removed.") : QString());
+        if (!path.isEmpty() || !isMedia(uri)) {
+            // Places prefixes the phone's name.
+            emit mounted(request, uri, path, path.isEmpty() ? tr("The drive was changed or removed.") : QString());
+            return;
+        }
+        // The media storage has no volume: mount its address itself, as
+        // g_volume_mount does for the documents.
+        GFile *root = g_file_new_for_uri(uri.toUtf8().constData());
+        auto *pending = new Pending(this, uri, request);
+        g_signal_connect(pending->operation, "ask-question", G_CALLBACK(PhonesCallbacks::question), pending);
+        g_file_mount_enclosing_volume(root, G_MOUNT_MOUNT_NONE, pending->operation, nullptr,
+                                      PhonesCallbacks::mountedFile, pending);
+        g_object_unref(root);
         return;
     }
     auto *pending = new Pending(this, uri, request);

@@ -1235,15 +1235,23 @@ private slots:
         QCOMPARE(Phones::glyph("gphoto2://Pixel/", {"phone", "phone-symbolic"}), QString("phone"));
     }
 
-    void anIphoneOffersItsDocuments()
+    void anIphoneOffersItsDocumentsAndMedia()
     {
-        // GVfs reaches the documents at port 3. The rest of the device isn't
-        // listed, and GVfs's folder for the documents is told from others.
+        // GVfs reaches the documents at port 3 and the media storage at the
+        // default port. Other AFC services aren't listed, and GVfs's folder
+        // for the documents is told from others.
+        QVERIFY(Phones::isPhone("afc://00008101-000864180C30001E/"));
+        QVERIFY(Phones::isPhone("afc://00008101-000864180C30001E:1/"));
         QVERIFY(Phones::isPhone("afc://00008101-000864180C30001E:3/"));
         QVERIFY(Phones::isPhone("afc://a1b2c3d4e5f60718293a4b5c6d7e8f9001122334:3"));
-        QVERIFY(!Phones::isPhone("afc://00008101-000864180C30001E/"));
         QVERIFY(!Phones::isPhone("afc://00008101-000864180C30001E:2/"));
+        QVERIFY(Phones::isMedia("afc://00008101-000864180C30001E/"));
+        QVERIFY(Phones::isMedia("afc://00008101-000864180C30001E:1/"));
+        QVERIFY(!Phones::isMedia("afc://00008101-000864180C30001E:3/"));
+        QVERIFY(!Phones::isMedia("mtp://Xiaomi_Xiaomi_17T_Pro_AICITSYHX4FQT4NJ/"));
+        QVERIFY(!Phones::isMedia(""));
         QCOMPARE(Phones::glyph("afc://00008101-000864180C30001E:3/", {"phone-apple-iphone"}), QString("phone"));
+        QCOMPARE(Phones::glyph("afc://00008101-000864180C30001E/", {"phone-apple-iphone"}), QString("phone"));
 
         const QString documents = Mounter::root() + "/afc:host=00008101-000864180C30001E,port=3";
         QVERIFY(Phones::isDocuments(documents));
@@ -1314,6 +1322,38 @@ private slots:
         places.eject(mounted.path, mounted.uri);
         QVERIFY(fake->calls.isEmpty());
         QVERIFY(places.m_releasingRoots.isEmpty());
+    }
+
+    void anIphoneIsListedWithItsMediaStorage()
+    {
+        Phones::Device documents;
+        documents.name = "Documents on Jumeirah";
+        documents.uri = "afc://00008101-000864180C30001E:3/";
+        documents.icons = {"phone-apple-iphone"};
+        Phones::Device media;
+        media.name = "Media on iPhone";
+        media.uri = "afc://00008101-000864180C30001E/";
+        media.icons = {"phone-apple-iphone"};
+
+        QVariantList rows = Places::phoneRows({documents, media});
+        QCOMPARE(rows.size(), 2);
+        QVariantMap row = rows.at(0).toMap();
+        QCOMPARE(row.value("name").toString(), QString("Documents on Jumeirah"));
+        QCOMPARE(row.value("volume").toString(), documents.uri);
+        row = rows.at(1).toMap();
+        QCOMPARE(row.value("name").toString(), QString("Media on iPhone"));
+        QCOMPARE(row.value("icon").toString(), QString("phone"));
+        QCOMPARE(row.value("volume").toString(), media.uri);
+        QCOMPARE(row.value("identity").toString(), media.uri);
+
+        const QString root = "/run/user/1000/gvfs/afc:host=00008101-000864180C30001E";
+        media.path = root;
+        media.canUnmount = true;
+        rows = Places::phoneRows({documents, media});
+        row = rows.at(1).toMap();
+        QCOMPARE(row.value("path").toString(), root);
+        QCOMPARE(row.value("release").toString(), QString("unmount"));
+        QVERIFY(!row.contains("volume"));
     }
 
     static Phones::Device xiaomi(const QString &path = {})
