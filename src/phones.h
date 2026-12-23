@@ -31,11 +31,37 @@ public:
         bool canUnmount = false;
     };
 
+    // A GIO volume or mount, flattened for devicesFrom().
+    struct Volume {
+        QString uri;
+        QString name;
+        QStringList icons;
+        bool mounted = false;
+        QString path;
+        bool canEject = false;
+        bool canUnmount = false;
+    };
+    struct Mount {
+        QString uri;
+        QString name;
+        QStringList icons;
+        QString path;
+        bool canEject = false;
+        bool canUnmount = false;
+        bool shadowed = false;
+        bool hasVolume = false;
+    };
+
     explicit Phones(QObject *parent = nullptr);
     ~Phones() override;
 
     // Every phone and camera plugged in, mounted or not.
     virtual QList<Device> devices() const;
+
+    // The phones and cameras among GIO's volumes and mounts, including the
+    // media storage derived from an iPhone or iPad's documents volume.
+    // devices() reads GIO's lists for it; kept static for tests.
+    static QList<Device> devicesFrom(const QList<Volume> &volumes, const QList<Mount> &mounts);
 
     // Whether GVfs reaches `uri` over MTP or PTP (gphoto2), or it's an iPhone
     // or iPad's documents or media storage over AFC: a phone or a camera,

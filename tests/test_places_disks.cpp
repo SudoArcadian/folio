@@ -1324,6 +1324,59 @@ private slots:
         QVERIFY(places.m_releasingRoots.isEmpty());
     }
 
+    void anIphoneDocumentsVolumeBringsItsMediaStorage()
+    {
+        // GVfs announces only the documents volume; the media row is
+        // derived from its address.
+        Phones::Volume documents;
+        documents.uri = "afc://00008101-000864180C30001E:3/";
+        documents.name = "Documents on Jumeirah";
+        documents.icons = {"phone-apple-iphone"};
+
+        QList<Phones::Device> devices = Phones::devicesFrom({documents}, {});
+        QCOMPARE(devices.size(), 2);
+        QCOMPARE(devices.at(0).uri, documents.uri);
+        QCOMPARE(devices.at(0).name, documents.name);
+        const Phones::Device media = devices.at(1);
+        QCOMPARE(media.uri, QString("afc://00008101-000864180C30001E/"));
+        QCOMPARE(media.name, QString("Media on iPhone"));
+        QCOMPARE(media.icons, documents.icons);
+        QVERIFY(media.path.isEmpty());
+        QVERIFY(!media.canEject);
+        QVERIFY(!media.canUnmount);
+
+        // Mounted from its address already (GIO may spell the default port
+        // as :1): the derived row carries that mount and its release action,
+        // and the mount doesn't become a second row.
+        Phones::Mount mount;
+        mount.uri = "afc://00008101-000864180C30001E:1/";
+        mount.name = "00008101-000864180C30001E";
+        mount.icons = {"phone-apple-iphone"};
+        mount.path = "/run/user/1000/gvfs/afc:host=00008101-000864180C30001E";
+        mount.canUnmount = true;
+        devices = Phones::devicesFrom({documents}, {mount});
+        QCOMPARE(devices.size(), 2);
+        QCOMPARE(devices.at(1).uri, QString("afc://00008101-000864180C30001E/"));
+        QCOMPARE(devices.at(1).path, mount.path);
+        QVERIFY(devices.at(1).canUnmount);
+        QVERIFY(!devices.at(1).canEject);
+
+        // A volume GIO lists at the default port too: still one media row,
+        // whichever order the volumes come in.
+        Phones::Volume mediaVolume;
+        mediaVolume.uri = "afc://00008101-000864180C30001E:1/";
+        mediaVolume.name = "Media on iPhone";
+        mediaVolume.icons = {"phone-apple-iphone"};
+        devices = Phones::devicesFrom({documents, mediaVolume}, {});
+        QCOMPARE(devices.size(), 2);
+        QCOMPARE(devices.at(0).uri, documents.uri);
+        QCOMPARE(devices.at(1).uri, QString("afc://00008101-000864180C30001E/"));
+        devices = Phones::devicesFrom({mediaVolume, documents}, {});
+        QCOMPARE(devices.size(), 2);
+        QCOMPARE(devices.at(0).uri, mediaVolume.uri);
+        QCOMPARE(devices.at(1).uri, documents.uri);
+    }
+
     void anIphoneIsListedWithItsMediaStorage()
     {
         Phones::Device documents;

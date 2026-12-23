@@ -64,11 +64,20 @@ QStringList iconNames(GIcon *icon) {
 }
 
 // Two spellings of one address: GVfs hands back the trailing slash it was
-// given, or not.
+// given, or not, and writes an AFC device's default (media) service either
+// as afc://<UDID>/ or afc://<UDID>:1/.
 bool sameUri(const QString &a, const QString &b) {
     auto bare = [](QString uri) {
         while (uri.endsWith('/'))
             uri.chop(1);
+        const QString scheme = QStringLiteral("afc://");
+        if (uri.startsWith(scheme)) {
+            const qsizetype start = scheme.size();
+            const qsizetype slash = uri.indexOf('/', start);
+            const qsizetype authorityEnd = slash < 0 ? uri.size() : slash;
+            if (uri.mid(start, authorityEnd - start).endsWith(":1"))
+                uri.remove(authorityEnd - 2, 2);
+        }
         return uri;
     };
     return bare(a) == bare(b);
@@ -339,76 +348,126 @@ QString Phones::glyph(const QString &uri, const QStringList &icons) {
     return QUrl(uri).scheme() == "gphoto2" && !phoneIcon ? QStringLiteral("camera") : QStringLiteral("phone");
 }
 
-QList<Phones::Device> Phones::devices() const {
+QList<Phones::Device> Phones::devicesFrom(const QList<Volume> &volumes, const QList<Mount> &mounts) {
     QList<Device> devices;
     QStringList seen;
-    GList *volumes = g_volume_monitor_get_volumes(m_monitor);
-    for (GList *l = volumes; l; l = l->next) {
-        auto *volume = G_VOLUME(l->data);
-        const QString uri = activationUri(volume);
-        if (!isPhone(uri))
+
+    // The mount at `uri`: its volume's, or failing that (one mounted from its
+    // address with no volume to go with it) the mount at that address.
+    auto mountAt = [&](const QString &uri, Device &device) {
+        for (const Volume &volume : volumes) {
+            if (!sameUri(volume.uri, uri))
+                continue;
+            if (volume.mounted) {
+                device.path = volume.path;
+                device.canEject = volume.canEject;
+                device.canUnmount = volume.canUnmount;
+            }
+            return;
+        }
+        for (const Mount &mount : mounts) {
+            if (mount.shadowed || !sameUri(mount.uri, uri))
+                continue;
+            device.path = mount.path;
+            device.canEject = mount.canEject;
+            device.canUnmount = mount.canUnmount;
+            return;
+        }
+    };
+
+    for (const Volume &volume : volumes) {
+        if (!isPhone(volume.uri)
+            || std::any_of(seen.cbegin(), seen.cend(), [&](const QString &s) { return sameUri(s, volume.uri); }))
             continue;
         Device device;
-        device.uri = uri;
-        device.name = owned(g_volume_get_name(volume));
-        device.icons = iconNames(g_volume_get_icon(volume));
-        if (GMount *mount = g_volume_get_mount(volume)) {
-            device.path = mountPath(mount);
-            device.canEject = g_mount_can_eject(mount);
-            device.canUnmount = g_mount_can_unmount(mount);
-            g_object_unref(mount);
+        device.uri = volume.uri;
+        device.name = volume.name;
+        device.icons = volume.icons;
+        if (volume.mounted) {
+            device.path = volume.path;
+            device.canEject = volume.canEject;
+            device.canUnmount = volume.canUnmount;
         }
-        seen << uri;
+        seen << volume.uri;
         devices << device;
 
         // GVfs announces the documents volume of an iPhone or iPad but not
         // its media storage; add that beside it, and pick up its mount if it
         // was mounted from its address already.
-        const QString media = mediaUriFor(uri);
+        const QString media = mediaUriFor(volume.uri);
         if (!media.isEmpty()
             && !std::any_of(seen.cbegin(), seen.cend(), [&](const QString &s) { return sameUri(s, media); })) {
             Device mediaDevice;
             mediaDevice.uri = media;
-            mediaDevice.name = tr("Media on %1").arg(deviceKind(device.icons));
-            mediaDevice.icons = device.icons;
-            if (GMount *mount = findMount(m_monitor, media)) {
-                mediaDevice.path = mountPath(mount);
-                mediaDevice.canEject = g_mount_can_eject(mount);
-                mediaDevice.canUnmount = g_mount_can_unmount(mount);
-                g_object_unref(mount);
-            }
+            mediaDevice.name = tr("Media on %1").arg(deviceKind(volume.icons));
+            mediaDevice.icons = volume.icons;
+            mountAt(media, mediaDevice);
             seen << media;
             devices << mediaDevice;
         }
     }
-    g_list_free_full(volumes, g_object_unref);
 
     // A phone mounted from its address (`gio mount mtp://…`) that its volume
     // doesn't claim. The mount it shadows, GVfs's own, is left out: its
     // volume's mount stands for it.
-    GList *mounts = g_volume_monitor_get_mounts(m_monitor);
-    for (GList *l = mounts; l; l = l->next) {
-        auto *mount = G_MOUNT(l->data);
-        const QString uri = mountUri(mount);
-        if (g_mount_is_shadowed(mount) || !isPhone(uri)
-            || std::any_of(seen.begin(), seen.end(), [&](const QString &s) { return sameUri(s, uri); }))
+    for (const Mount &mount : mounts) {
+        if (mount.shadowed || !isPhone(mount.uri) || mount.hasVolume
+            || std::any_of(seen.cbegin(), seen.cend(), [&](const QString &s) { return sameUri(s, mount.uri); }))
             continue;
-        if (GVolume *volume = g_mount_get_volume(mount)) {
-            g_object_unref(volume);
-            continue;
-        }
         Device device;
-        device.uri = uri;
-        device.name = owned(g_mount_get_name(mount));
-        device.icons = iconNames(g_mount_get_icon(mount));
-        device.path = mountPath(mount);
-        device.canEject = g_mount_can_eject(mount);
-        device.canUnmount = g_mount_can_unmount(mount);
-        seen << uri;
+        device.uri = mount.uri;
+        device.name = mount.name;
+        device.icons = mount.icons;
+        device.path = mount.path;
+        device.canEject = mount.canEject;
+        device.canUnmount = mount.canUnmount;
+        seen << mount.uri;
         devices << device;
     }
-    g_list_free_full(mounts, g_object_unref);
     return devices;
+}
+
+QList<Phones::Device> Phones::devices() const {
+    QList<Volume> volumes;
+    GList *list = g_volume_monitor_get_volumes(m_monitor);
+    for (GList *l = list; l; l = l->next) {
+        auto *volume = G_VOLUME(l->data);
+        Volume item;
+        item.uri = activationUri(volume);
+        item.name = owned(g_volume_get_name(volume));
+        item.icons = iconNames(g_volume_get_icon(volume));
+        if (GMount *mount = g_volume_get_mount(volume)) {
+            item.mounted = true;
+            item.path = mountPath(mount);
+            item.canEject = g_mount_can_eject(mount);
+            item.canUnmount = g_mount_can_unmount(mount);
+            g_object_unref(mount);
+        }
+        volumes << item;
+    }
+    g_list_free_full(list, g_object_unref);
+
+    QList<Mount> mounts;
+    list = g_volume_monitor_get_mounts(m_monitor);
+    for (GList *l = list; l; l = l->next) {
+        auto *mount = G_MOUNT(l->data);
+        Mount item;
+        item.uri = mountUri(mount);
+        item.name = owned(g_mount_get_name(mount));
+        item.icons = iconNames(g_mount_get_icon(mount));
+        item.path = mountPath(mount);
+        item.canEject = g_mount_can_eject(mount);
+        item.canUnmount = g_mount_can_unmount(mount);
+        item.shadowed = g_mount_is_shadowed(mount);
+        if (GVolume *volume = g_mount_get_volume(mount)) {
+            item.hasVolume = true;
+            g_object_unref(volume);
+        }
+        mounts << item;
+    }
+    g_list_free_full(list, g_object_unref);
+
+    return devicesFrom(volumes, mounts);
 }
 
 void Phones::mount(const QString &uri, quint64 request) {
